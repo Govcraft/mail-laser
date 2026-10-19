@@ -24,13 +24,13 @@ use mail_laser::webhook::WebhookState;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio_rustls::TlsConnector;
 use testcontainers::core::wait::WaitFor;
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 fn init_crypto() {
     rustls::crypto::aws_lc_rs::default_provider()
@@ -317,8 +317,7 @@ async fn start_dns_mock(domain: &str, spf_txt: &str, dmarc_txt: &str) -> String 
         ),
         1,
     );
-    let dmarc_name =
-        Name::from_ascii(format!("_dmarc.{}.", domain)).expect("dmarc name parses");
+    let dmarc_name = Name::from_ascii(format!("_dmarc.{}.", domain)).expect("dmarc name parses");
     authority.upsert_mut(
         Record::from_rdata(
             dmarc_name,
@@ -1347,12 +1346,7 @@ async fn test_dmarc_enforce_rejects_fail_with_550() {
 
     // DNS mock: SPF `-all` forces SPF Fail; no DKIM signature → DKIM None;
     // DMARC record present → outcome Fail (not NoPolicy).
-    let dns_addr = start_dns_mock(
-        "dmarcfail.example",
-        "v=spf1 -all",
-        "v=DMARC1; p=reject;",
-    )
-    .await;
+    let dns_addr = start_dns_mock("dmarcfail.example", "v=spf1 -all", "v=DMARC1; p=reject;").await;
 
     let smtp_port = get_free_port();
     let webhook_url = format!("{}/webhook", mock_url);
