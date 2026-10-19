@@ -101,8 +101,10 @@ impl WebhookClient {
     pub fn new(config: Config) -> Self {
         // Allow plain HTTP only for loopback webhook URLs — the
         // sidecar-on-the-same-task deployment pattern. External hosts still
-        // require HTTPS in release builds.
-        let allow_loopback_http = config.webhook_url.starts_with("http://127.0.0.1")
+        // require HTTPS in release builds; debug builds accept plain HTTP for
+        // any host to ease local development.
+        let allow_plain_http = cfg!(debug_assertions)
+            || config.webhook_url.starts_with("http://127.0.0.1")
             || config.webhook_url.starts_with("http://localhost")
             || config.webhook_url.starts_with("http://[::1]");
 
@@ -110,10 +112,7 @@ impl WebhookClient {
             let connector = HttpsConnectorBuilder::new()
                 .with_native_roots()
                 .expect("Failed to load native root certificates for hyper-rustls");
-            #[cfg(debug_assertions)]
-            let connector = connector.https_or_http();
-            #[cfg(not(debug_assertions))]
-            let connector = if allow_loopback_http {
+            let connector = if allow_plain_http {
                 connector.https_or_http()
             } else {
                 connector.https_only()
