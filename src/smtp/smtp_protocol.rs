@@ -126,15 +126,7 @@ where
                 // Expect MAIL FROM or STARTTLS after greeting.
                 let upper_line = line.to_uppercase(); // Avoid repeated conversions
                 if upper_line.starts_with("MAIL FROM:") {
-                    if let Some(email) = self.extract_email(line) {
-                        // Caller responds (250 OK or 550) after running authorization.
-                        self.state = SmtpState::MailFrom;
-                        Ok(SmtpCommandResult::MailFrom(email))
-                    } else {
-                        self.write_line("501 Syntax error in MAIL FROM parameters")
-                            .await?;
-                        Ok(SmtpCommandResult::Continue)
-                    }
+                    self.handle_mail_from(line).await
                 } else if upper_line.starts_with("STARTTLS") {
                     // Handle STARTTLS command
                     self.write_line("220 Go ahead").await?;
@@ -154,15 +146,7 @@ where
             SmtpState::MailFrom => {
                 // Expect RCPT TO after MAIL FROM.
                 if line.to_uppercase().starts_with("RCPT TO:") {
-                    if let Some(email) = self.extract_email(line) {
-                        // Response (250 or 550) is handled by the caller based on validation.
-                        self.state = SmtpState::RcptTo;
-                        Ok(SmtpCommandResult::RcptTo(email))
-                    } else {
-                        self.write_line("501 Syntax error in RCPT TO parameters")
-                            .await?;
-                        Ok(SmtpCommandResult::Continue)
-                    }
+                    self.handle_rcpt_to(line).await
                 } else if line.to_uppercase().starts_with("QUIT") {
                     self.write_line("221 Bye").await?;
                     Ok(SmtpCommandResult::Quit)
@@ -180,15 +164,8 @@ where
                     self.state = SmtpState::Data;
                     Ok(SmtpCommandResult::DataStart)
                 } else if line.to_uppercase().starts_with("RCPT TO:") {
-                    // Allow multiple recipients.
-                    if let Some(email) = self.extract_email(line) {
-                        // Response handled by caller. State remains RcptTo.
-                        Ok(SmtpCommandResult::RcptTo(email))
-                    } else {
-                        self.write_line("501 Syntax error in RCPT TO parameters")
-                            .await?;
-                        Ok(SmtpCommandResult::Continue)
-                    }
+                    // Allow multiple recipients. State remains RcptTo.
+                    self.handle_rcpt_to(line).await
                 } else if line.to_uppercase().starts_with("QUIT") {
                     self.write_line("221 Bye").await?;
                     Ok(SmtpCommandResult::Quit)
@@ -245,55 +222,239 @@ where
         Ok(())
     }
 
+    /// Handles `MAIL FROM:<path> [SP esmtp-param ...]`.
+    ///
+    /// On success the state advances to `MailFrom` and the caller replies (250 OK
+    /// or 550) after running authorization. An unparseable path or a malformed
+    /// `SIZE` value gets `501`; a declared `SIZE` above the configured maximum
+    /// gets `552` (RFC 1870). Every other parameter is ignored. On rejection the
+    /// state is left unchanged so the client can retry.
+    async fn handle_mail_from(&mut self, line: &str) -> Result<SmtpCommandResult> {
+        let parsed = split_envelope_argument(line)
+            .and_then(|(path, params)| mailbox_from_path(path, line).map(|email| (email, params)));
+        let Some((email, params)) = parsed else {
+            self.write_line("501 Syntax error in MAIL FROM parameters")
+                .await?;
+            return Ok(SmtpCommandResult::Continue);
+        };
+
+        match check_size_param(params, self.max_message_size_bytes) {
+            SizeCheck::Acceptable => {
+                self.state = SmtpState::MailFrom;
+                Ok(SmtpCommandResult::MailFrom(email))
+            }
+            SizeCheck::Malformed => {
+                warn!("Malformed SIZE parameter in MAIL FROM line '{}'", line);
+                self.write_line("501 Syntax error in MAIL FROM parameters")
+                    .await?;
+                Ok(SmtpCommandResult::Continue)
+            }
+            SizeCheck::Exceeds(declared) => {
+                warn!(
+                    "Rejecting MAIL FROM '{}': declared SIZE {} exceeds max_message_size_bytes ({})",
+                    email, declared, self.max_message_size_bytes
+                );
+                self.write_line("552 5.3.4 Message size exceeds fixed maximum message size")
+                    .await?;
+                Ok(SmtpCommandResult::Continue)
+            }
+        }
+    }
+
+    /// Handles `RCPT TO:<path> [SP esmtp-param ...]` in both the `MailFrom` and
+    /// `RcptTo` states. Parameters (e.g. `NOTIFY=NEVER`) are ignored.
+    ///
+    /// On success the state is `RcptTo` and the caller replies (250 or 550) after
+    /// checking the recipient; an unparseable path gets `501`.
+    async fn handle_rcpt_to(&mut self, line: &str) -> Result<SmtpCommandResult> {
+        if let Some(email) = self.extract_email(line) {
+            self.state = SmtpState::RcptTo;
+            Ok(SmtpCommandResult::RcptTo(email))
+        } else {
+            self.write_line("501 Syntax error in RCPT TO parameters")
+                .await?;
+            Ok(SmtpCommandResult::Continue)
+        }
+    }
+
     /// Extracts the email address from a MAIL FROM or RCPT TO command line.
     ///
-    /// Uses `mailparse::addrparse` to robustly handle addresses with or without
-    /// display names, enclosed in angle brackets or not (within the command syntax).
-    /// Expects input like "MAIL FROM:<user@example.com>" or "RCPT TO:<Name <user@example.com>>".
+    /// Only the path is parsed: ESMTP parameters after it (RFC 5321 §4.1.2, such
+    /// as `SIZE=68311` or `NOTIFY=NEVER`) are split off first. Expects input like
+    /// "MAIL FROM:<user@example.com> SIZE=1000" or "RCPT TO:<Name <user@example.com>>".
     fn extract_email(&self, line: &str) -> Option<String> {
-        // Find the colon separating the command verb from the address part.
-        let addr_part = line.split_once(':').map(|(_cmd, addr)| addr.trim());
-
-        addr_part.and_then(|addr_spec| {
-            // Remove outer angle brackets if present, as addrparse expects the raw address spec.
-            let spec_to_parse = addr_spec
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))
-                .unwrap_or(addr_spec);
-
-            match addrparse(spec_to_parse) {
-                Ok(addrs) => {
-                    // Get the actual email address from the first parsed address.
-                    addrs.first().and_then(|mail_addr| {
-                        match mail_addr {
-                            MailAddr::Single(spec) => Some(spec.addr.clone()),
-                            // Group addresses aren't typically valid in MAIL FROM/RCPT TO,
-                            // but handle defensively by returning None.
-                            MailAddr::Group(_) => {
-                                warn!(
-                                    "Unexpected group address found in MAIL FROM/RCPT TO: {}",
-                                    spec_to_parse
-                                );
-                                None
-                            }
-                        }
-                    })
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to parse address spec '{}' from line '{}': {}",
-                        spec_to_parse, line, e
-                    );
-                    None // Treat parse failure as address not found.
-                }
-            }
-        })
+        split_envelope_argument(line).and_then(|(path, _params)| mailbox_from_path(path, line))
     }
 
     /// Returns the current `SmtpState` of the protocol handler.
     pub fn get_state(&self) -> SmtpState {
         self.state
     }
+}
+
+/// Splits a MAIL FROM / RCPT TO command line into `(path, parameters)` using
+/// the text after the first `:`. Returns `None` when the line has no `:`.
+fn split_envelope_argument(line: &str) -> Option<(&str, &str)> {
+    line.split_once(':')
+        .map(|(_verb, argument)| split_path_and_params(argument))
+}
+
+/// Splits a MAIL FROM / RCPT TO argument into `(path, parameters)`.
+///
+/// RFC 5321 §4.1.2 defines the argument as `<path> [SP esmtp-param *(SP esmtp-param)]`,
+/// so a bracketed path ends at the `>` that closes its opening `<`. Nested
+/// brackets (the tolerated `<Name <user@example.com>>` form) and brackets inside
+/// quoted local parts do not end it early. An un-bracketed path ends at the first
+/// whitespace. An unterminated `<` yields the whole argument as the path, so the
+/// address parser rejects it.
+fn split_path_and_params(argument: &str) -> (&str, &str) {
+    let argument = argument.trim();
+    let path_end = if argument.starts_with('<') {
+        closing_bracket_index(argument).map(|index| index + '>'.len_utf8())
+    } else {
+        argument.find(char::is_whitespace)
+    };
+    match path_end {
+        Some(end) => {
+            let (path, params) = argument.split_at(end);
+            (path, params.trim_start())
+        }
+        None => (argument, ""),
+    }
+}
+
+/// Byte index of the `>` that balances the leading `<` of `path`, skipping
+/// brackets inside double-quoted strings. `None` when the path is unterminated.
+fn closing_bracket_index(path: &str) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in path.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '<' if !in_quotes => depth += 1,
+            '>' if !in_quotes => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses the mailbox out of a MAIL FROM / RCPT TO path, logging why on failure.
+///
+/// Uses `mailparse::addrparse` to handle addresses with or without display
+/// names. `line` is the full command line and is only used in log messages.
+fn mailbox_from_path(path: &str, line: &str) -> Option<String> {
+    // Remove outer angle brackets if present, as addrparse expects the raw address spec.
+    let spec_to_parse = path
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(path);
+
+    match addrparse(spec_to_parse) {
+        Ok(addrs) => {
+            // Get the actual email address from the first parsed address.
+            addrs.first().and_then(|mail_addr| {
+                match mail_addr {
+                    MailAddr::Single(spec) => Some(spec.addr.clone()),
+                    // Group addresses aren't typically valid in MAIL FROM/RCPT TO,
+                    // but handle defensively by returning None.
+                    MailAddr::Group(_) => {
+                        warn!(
+                            "Unexpected group address found in MAIL FROM/RCPT TO: {}",
+                            spec_to_parse
+                        );
+                        None
+                    }
+                }
+            })
+        }
+        Err(e) => {
+            warn!(
+                "Failed to parse address spec '{}' from line '{}': {}",
+                spec_to_parse, line, e
+            );
+            None // Treat parse failure as address not found.
+        }
+    }
+}
+
+/// One ESMTP parameter, `esmtp-keyword ["=" esmtp-value]` (RFC 5321 §4.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EsmtpParam<'a> {
+    keyword: &'a str,
+    value: Option<&'a str>,
+}
+
+impl<'a> EsmtpParam<'a> {
+    /// Splits a single parameter token at its first `=`. The value is kept
+    /// verbatim, so `AUTH=<>` stays an inert parameter rather than a path.
+    fn parse(token: &'a str) -> Self {
+        match token.split_once('=') {
+            Some((keyword, value)) => Self {
+                keyword,
+                value: Some(value),
+            },
+            None => Self {
+                keyword: token,
+                value: None,
+            },
+        }
+    }
+
+    /// ESMTP keywords are case-insensitive.
+    fn is(&self, keyword: &str) -> bool {
+        self.keyword.eq_ignore_ascii_case(keyword)
+    }
+}
+
+/// Iterates the whitespace-separated ESMTP parameters that follow a path.
+fn esmtp_params(params: &str) -> impl Iterator<Item = EsmtpParam<'_>> {
+    params.split_whitespace().map(EsmtpParam::parse)
+}
+
+/// Outcome of checking a MAIL FROM `SIZE` parameter (RFC 1870) against the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeCheck {
+    /// No `SIZE` parameter, or the declared size is within the limit.
+    Acceptable,
+    /// `SIZE` is present but has no value or a value that is not decimal digits.
+    Malformed,
+    /// The declared size exceeds the configured maximum.
+    Exceeds(u64),
+}
+
+/// Checks the first `SIZE` parameter in `params` against `max_message_size_bytes`.
+/// A size equal to the limit is acceptable.
+fn check_size_param(params: &str, max_message_size_bytes: u64) -> SizeCheck {
+    let Some(size) = esmtp_params(params).find(|param| param.is("SIZE")) else {
+        return SizeCheck::Acceptable;
+    };
+    match size.value.and_then(parse_size_value) {
+        None => SizeCheck::Malformed,
+        Some(declared) if declared > max_message_size_bytes => SizeCheck::Exceeds(declared),
+        Some(_) => SizeCheck::Acceptable,
+    }
+}
+
+/// Parses an RFC 1870 `size-value` (decimal digits only, no sign). An all-digit
+/// value too large for `u64` saturates, so it trips the limit instead of being
+/// reported as malformed.
+fn parse_size_value(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(value.parse().unwrap_or(u64::MAX))
 }
 
 /// Represents the outcome of processing a single SMTP command line.
@@ -918,5 +1079,436 @@ mod tests {
         assert!(written.starts_with("220"));
         assert!(written.contains("MailLaser"));
         assert!(written.ends_with("\r\n"));
+    }
+
+    // --- ESMTP parameters on MAIL FROM / RCPT TO (RFC 5321 §4.1.2, RFC 1870) ---
+
+    type CapturingProtocol = SmtpProtocol<BufReader<io::Empty>, std::io::Cursor<Vec<u8>>>;
+
+    // Protocol whose writer captures every reply, so tests can assert exact response lines.
+    fn create_capturing_protocol(
+        max_message_size_bytes: u64,
+        state: SmtpState,
+    ) -> CapturingProtocol {
+        let reader = BufReader::new(io::empty());
+        let writer = std::io::Cursor::new(Vec::new());
+        let mut protocol = SmtpProtocol::new(reader, writer, max_message_size_bytes);
+        protocol.state = state;
+        protocol
+    }
+
+    fn written(protocol: &CapturingProtocol) -> String {
+        String::from_utf8(protocol.writer.get_ref().clone()).unwrap()
+    }
+
+    const SIZE_EXCEEDED_REPLY: &str =
+        "552 5.3.4 Message size exceeds fixed maximum message size\r\n";
+    const MAIL_FROM_SYNTAX_REPLY: &str = "501 Syntax error in MAIL FROM parameters\r\n";
+
+    // The exact command Google Workspace sends after seeing `250-SIZE` in our EHLO reply.
+    #[tokio::test]
+    async fn test_mail_from_with_size_param_is_accepted() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<luisv@languagers.com> SIZE=68311")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "luisv@languagers.com"),
+            "Expected MailFrom(luisv@languagers.com), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+        // No reply here: the session loop writes the 250 after recording the sender.
+        assert_eq!(written(&protocol), "");
+    }
+
+    #[tokio::test]
+    async fn test_lowercase_mail_from_with_lowercase_size_param() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("mail from:<a@b.com> size=83")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "a@b.com"),
+            "Expected MailFrom(a@b.com), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_size_exceeding_max_returns_552() {
+        let mut protocol = create_capturing_protocol(1024, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<a@b.com> SIZE=99999999")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::Continue),
+            "Expected Continue after 552, got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::Greeted);
+        assert_eq!(written(&protocol), SIZE_EXCEEDED_REPLY);
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_size_equal_to_max_is_accepted() {
+        let mut protocol = create_capturing_protocol(1024, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<a@b.com> SIZE=1024")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "a@b.com"),
+            "SIZE equal to the limit must be accepted, got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+        assert_eq!(written(&protocol), "");
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_non_numeric_size_returns_501() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<a@b.com> SIZE=abc")
+            .await
+            .unwrap();
+        assert!(matches!(result, SmtpCommandResult::Continue));
+        assert_eq!(protocol.get_state(), SmtpState::Greeted);
+        assert_eq!(written(&protocol), MAIL_FROM_SYNTAX_REPLY);
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_size_without_value_returns_501() {
+        for line in [
+            "MAIL FROM:<a@b.com> SIZE=",
+            "MAIL FROM:<a@b.com> SIZE",
+            "MAIL FROM:<a@b.com> SIZE=-5",
+        ] {
+            let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+            let result = protocol.process_command(line).await.unwrap();
+            assert!(
+                matches!(result, SmtpCommandResult::Continue),
+                "{:?} should be rejected, got {:?}",
+                line,
+                result
+            );
+            assert_eq!(protocol.get_state(), SmtpState::Greeted, "line: {:?}", line);
+            assert_eq!(
+                written(&protocol),
+                MAIL_FROM_SYNTAX_REPLY,
+                "line: {:?}",
+                line
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_ignores_unknown_params() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<a@b.com> BODY=8BITMIME SIZE=10")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "a@b.com"),
+            "Expected MailFrom(a@b.com), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+    }
+
+    // `AUTH=<>` carries angle brackets of its own; they must not be mistaken for the path.
+    #[tokio::test]
+    async fn test_mail_from_ignores_auth_param_with_brackets() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<a@b.com> AUTH=<> SIZE=10")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "a@b.com"),
+            "Expected MailFrom(a@b.com), got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_display_name_path_with_params() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<John Doe <john@example.com>> SIZE=10")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "john@example.com"),
+            "Expected MailFrom(john@example.com), got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mail_from_unbracketed_path_with_params() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:user@example.com SIZE=10")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "user@example.com"),
+            "Expected MailFrom(user@example.com), got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_plain_mail_from_without_params_still_accepted() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::Greeted);
+        let result = protocol
+            .process_command("MAIL FROM:<user@example.com>")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "user@example.com"),
+            "Expected MailFrom(user@example.com), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+        assert_eq!(written(&protocol), "");
+    }
+
+    #[tokio::test]
+    async fn test_rcpt_to_with_notify_param_is_accepted() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::MailFrom);
+        let result = protocol
+            .process_command("RCPT TO:<translate@meridian.govcraft.ai> NOTIFY=NEVER")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::RcptTo(ref email) if email == "translate@meridian.govcraft.ai"),
+            "Expected RcptTo(translate@meridian.govcraft.ai), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::RcptTo);
+        // The session loop decides between 250 and 550; nothing is written here.
+        assert_eq!(written(&protocol), "");
+    }
+
+    #[tokio::test]
+    async fn test_additional_rcpt_to_with_params_in_rcptto_state() {
+        let mut protocol = create_capturing_protocol(26_214_400, SmtpState::RcptTo);
+        let result = protocol
+            .process_command(
+                "rcpt to:<another@example.com> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;another@example.com",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::RcptTo(ref email) if email == "another@example.com"),
+            "Expected RcptTo(another@example.com), got {:?}",
+            result
+        );
+        assert_eq!(protocol.get_state(), SmtpState::RcptTo);
+    }
+
+    // SIZE is a MAIL FROM parameter; on RCPT TO it is just another ignored parameter.
+    #[tokio::test]
+    async fn test_rcpt_to_does_not_validate_size_param() {
+        let mut protocol = create_capturing_protocol(1024, SmtpState::MailFrom);
+        let result = protocol
+            .process_command("RCPT TO:<rcpt@example.com> SIZE=abc")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::RcptTo(ref email) if email == "rcpt@example.com"),
+            "Expected RcptTo(rcpt@example.com), got {:?}",
+            result
+        );
+    }
+
+    // Walks a Gmail-style ESMTP session: an oversize declaration is refused with 552
+    // without losing the greeting, then the retried transaction runs to end-of-data.
+    #[tokio::test]
+    async fn test_full_esmtp_transaction_with_parameters() {
+        let mut protocol = create_capturing_protocol(100_000, SmtpState::Initial);
+
+        let result = protocol
+            .process_command("EHLO mail-yw1-f169.google.com")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::Helo(ref d) if d == "mail-yw1-f169.google.com")
+        );
+        assert_eq!(protocol.get_state(), SmtpState::Greeted);
+
+        let result = protocol
+            .process_command("MAIL FROM:<luisv@languagers.com> SIZE=200000")
+            .await
+            .unwrap();
+        assert!(matches!(result, SmtpCommandResult::Continue));
+        assert_eq!(protocol.get_state(), SmtpState::Greeted);
+
+        let result = protocol
+            .process_command("MAIL FROM:<luisv@languagers.com> SIZE=68311 BODY=8BITMIME")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::MailFrom(ref email) if email == "luisv@languagers.com")
+        );
+        assert_eq!(protocol.get_state(), SmtpState::MailFrom);
+
+        let result = protocol
+            .process_command("RCPT TO:<translate@meridian.govcraft.ai> NOTIFY=NEVER")
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmtpCommandResult::RcptTo(ref email) if email == "translate@meridian.govcraft.ai")
+        );
+        assert_eq!(protocol.get_state(), SmtpState::RcptTo);
+
+        let result = protocol.process_command("DATA").await.unwrap();
+        assert!(matches!(result, SmtpCommandResult::DataStart));
+
+        let result = protocol.process_command("Subject: Test").await.unwrap();
+        assert!(matches!(result, SmtpCommandResult::DataLine(ref line) if line == "Subject: Test"));
+
+        let result = protocol.process_command(".").await.unwrap();
+        assert!(matches!(result, SmtpCommandResult::DataEnd));
+        assert_eq!(protocol.get_state(), SmtpState::Greeted);
+
+        let output = written(&protocol);
+        assert!(output.contains("250-SIZE 100000\r\n"), "Got: {}", output);
+        assert!(output.contains(SIZE_EXCEEDED_REPLY), "Got: {}", output);
+        assert!(output.contains("354 "), "Got: {}", output);
+        assert!(
+            !output.contains("501"),
+            "No command may be rejected as a syntax error. Got: {}",
+            output
+        );
+    }
+
+    // --- Pure helpers: path / parameter splitting and SIZE checks ---
+
+    #[test]
+    fn test_split_path_and_params_bracketed_paths() {
+        let cases = [
+            ("<a@b.com>", ("<a@b.com>", "")),
+            ("<a@b.com> SIZE=10", ("<a@b.com>", "SIZE=10")),
+            (
+                "  <a@b.com>   SIZE=10  BODY=8BITMIME ",
+                ("<a@b.com>", "SIZE=10  BODY=8BITMIME"),
+            ),
+            ("<a@b.com> AUTH=<>", ("<a@b.com>", "AUTH=<>")),
+            (
+                "<John Doe <john@example.com>> SIZE=10",
+                ("<John Doe <john@example.com>>", "SIZE=10"),
+            ),
+            (
+                "<\"odd>local\"@example.com> SIZE=10",
+                ("<\"odd>local\"@example.com>", "SIZE=10"),
+            ),
+            (
+                "<\"esc\\\"aped>\"@example.com> SIZE=10",
+                ("<\"esc\\\"aped>\"@example.com>", "SIZE=10"),
+            ),
+        ];
+        for (argument, expected) in cases {
+            assert_eq!(
+                split_path_and_params(argument),
+                expected,
+                "argument: {:?}",
+                argument
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_path_and_params_unbracketed_and_unterminated() {
+        let cases = [
+            ("user@example.com", ("user@example.com", "")),
+            ("user@example.com SIZE=10", ("user@example.com", "SIZE=10")),
+            // Unterminated path: returned whole so the address parser rejects it.
+            ("<a@b.com SIZE=10", ("<a@b.com SIZE=10", "")),
+            ("", ("", "")),
+        ];
+        for (argument, expected) in cases {
+            assert_eq!(
+                split_path_and_params(argument),
+                expected,
+                "argument: {:?}",
+                argument
+            );
+        }
+    }
+
+    #[test]
+    fn test_split_envelope_argument_uses_text_after_first_colon() {
+        assert_eq!(
+            split_envelope_argument("MAIL FROM: <a@b.com> SIZE=10"),
+            Some(("<a@b.com>", "SIZE=10"))
+        );
+        assert_eq!(split_envelope_argument("MAIL FROM"), None);
+    }
+
+    #[test]
+    fn test_esmtp_params_split_keyword_and_value() {
+        let params: Vec<EsmtpParam<'_>> = esmtp_params("BODY=8BITMIME SMTPUTF8 AUTH=<>").collect();
+        assert_eq!(
+            params,
+            vec![
+                EsmtpParam {
+                    keyword: "BODY",
+                    value: Some("8BITMIME"),
+                },
+                EsmtpParam {
+                    keyword: "SMTPUTF8",
+                    value: None,
+                },
+                EsmtpParam {
+                    keyword: "AUTH",
+                    value: Some("<>"),
+                },
+            ]
+        );
+        assert!(params[0].is("body"));
+        assert!(!params[0].is("SIZE"));
+    }
+
+    #[test]
+    fn test_check_size_param_outcomes() {
+        let cases = [
+            ("", SizeCheck::Acceptable),
+            ("BODY=8BITMIME", SizeCheck::Acceptable),
+            ("SIZE=0", SizeCheck::Acceptable),
+            ("SIZE=100", SizeCheck::Acceptable),
+            ("size=101", SizeCheck::Exceeds(101)),
+            ("BODY=8BITMIME Size=500", SizeCheck::Exceeds(500)),
+            ("SIZE=abc", SizeCheck::Malformed),
+            ("SIZE=", SizeCheck::Malformed),
+            ("SIZE", SizeCheck::Malformed),
+            ("SIZE=-5", SizeCheck::Malformed),
+            ("SIZE=+5", SizeCheck::Malformed),
+            ("SIZE=1e3", SizeCheck::Malformed),
+        ];
+        for (params, expected) in cases {
+            assert_eq!(
+                check_size_param(params, 100),
+                expected,
+                "params: {:?}",
+                params
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_size_param_overflow_saturates_and_exceeds() {
+        assert_eq!(
+            check_size_param("SIZE=99999999999999999999999", u64::MAX - 1),
+            SizeCheck::Exceeds(u64::MAX)
+        );
     }
 }
