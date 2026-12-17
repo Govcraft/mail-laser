@@ -282,6 +282,7 @@ fn test_config(smtp_port: u16, webhook_url: &str) -> Config {
         dmarc_temperror_action: mail_laser::config::DmarcTempErrorAction::Reject,
         max_concurrent_per_ip: 0,
         max_unknown_rcpts_per_session: 0,
+        smtp_greeting: "MailLaser SMTP Server Ready".to_string(),
     }
 }
 

@@ -18,6 +18,7 @@ fn clear_test_env_vars() {
     env::remove_var("MAIL_LASER_WEBHOOK_URL");
     env::remove_var("MAIL_LASER_BIND_ADDRESS");
     env::remove_var("MAIL_LASER_PORT");
+    env::remove_var("MAIL_LASER_SMTP_GREETING");
     env::remove_var("MAIL_LASER_HEALTH_BIND_ADDRESS");
     env::remove_var("MAIL_LASER_HEALTH_PORT");
     env::remove_var("MAIL_LASER_HEADER_PREFIX");
@@ -556,4 +557,42 @@ async fn test_config_max_unknown_rcpts_rejects_garbage() {
         .unwrap_err()
         .to_string()
         .contains("MAIL_LASER_MAX_UNKNOWN_RCPTS_PER_SESSION"));
+}
+
+#[tokio::test]
+async fn test_config_smtp_greeting_default() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    clear_test_env_vars();
+    set_required_env();
+
+    let config = Config::from_env().expect("greeting is optional");
+    assert_eq!(config.smtp_greeting, "MailLaser SMTP Server Ready");
+
+    env::set_var("MAIL_LASER_SMTP_GREETING", "");
+    let config = Config::from_env().expect("empty greeting falls back to the default");
+    assert_eq!(config.smtp_greeting, "MailLaser SMTP Server Ready");
+}
+
+#[tokio::test]
+async fn test_config_smtp_greeting_custom() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    clear_test_env_vars();
+    set_required_env();
+
+    env::set_var("MAIL_LASER_SMTP_GREETING", "mx.example.com ESMTP");
+    let config = Config::from_env().expect("custom greeting must load");
+    assert_eq!(config.smtp_greeting, "mx.example.com ESMTP");
+}
+
+#[tokio::test]
+async fn test_config_smtp_greeting_rejects_line_breaks() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    clear_test_env_vars();
+    set_required_env();
+
+    for value in ["a\r\n250 b", "a\rb", "a\nb", "trailing\n"] {
+        env::set_var("MAIL_LASER_SMTP_GREETING", value);
+        let err = Config::from_env().expect_err("CR/LF must be rejected");
+        assert!(err.to_string().contains("MAIL_LASER_SMTP_GREETING"));
+    }
 }

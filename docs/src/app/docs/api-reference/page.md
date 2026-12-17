@@ -114,7 +114,7 @@ The `User-Agent` value is derived from `Cargo.toml` at compile time using `env!(
 
 | Server response | Meaning |
 |-----------------|---------|
-| `220 MailLaser SMTP Server Ready` | Connection accepted, waiting for EHLO/HELO. |
+| `220 MailLaser SMTP Server Ready` | Connection accepted, waiting for EHLO/HELO. The text after `220 ` is configurable via `MAIL_LASER_SMTP_GREETING`. |
 
 ### EHLO / HELO
 

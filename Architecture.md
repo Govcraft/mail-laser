@@ -64,6 +64,7 @@ All actors are supervised by the acton runtime with `RestartPolicy::Permanent`; 
 | `MAIL_LASER_CEDAR_ENTITIES` | no | — | Path to a Cedar entities JSON file. |
 | `MAIL_LASER_BIND_ADDRESS` | no | `0.0.0.0` | SMTP bind address. |
 | `MAIL_LASER_PORT` | no | `2525` | SMTP port (`u16`). |
+| `MAIL_LASER_SMTP_GREETING` | no | `MailLaser SMTP Server Ready` | Greeting text; the server prepends `220 `. CR/LF is rejected at startup. |
 | `MAIL_LASER_HEALTH_BIND_ADDRESS` | no | `0.0.0.0` | Health check bind address. |
 | `MAIL_LASER_HEALTH_PORT` | no | `8080` | Health check port (`u16`). |
 | `MAIL_LASER_HEADER_PREFIX` | no | empty | Comma-separated, case-insensitive header-name prefixes to forward. |

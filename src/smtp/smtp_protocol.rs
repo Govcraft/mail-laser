@@ -67,10 +67,11 @@ where
 
     /// Sends the initial SMTP greeting (220) to the client.
     ///
+    /// `greeting` is the text only; the `220 ` reply code is added here.
     /// This should be called immediately after establishing a connection.
     /// Transitions the state implicitly (caller should expect `Greeted` state next).
-    pub async fn send_greeting(&mut self) -> Result<()> {
-        self.write_line("220 MailLaser SMTP Server Ready").await // Informative greeting.
+    pub async fn send_greeting(&mut self, greeting: &str) -> Result<()> {
+        self.write_line(&format!("220 {greeting}")).await
     }
 
     /// Processes a single command line received from the client.
@@ -1073,12 +1074,13 @@ mod tests {
         let output_buffer = Cursor::new(Vec::new());
         let mut protocol = SmtpProtocol::new(reader, output_buffer, 26_214_400);
 
-        protocol.send_greeting().await.unwrap();
+        protocol
+            .send_greeting("mx.example.com ESMTP")
+            .await
+            .unwrap();
 
         let written = String::from_utf8(protocol.writer.get_ref().clone()).unwrap();
-        assert!(written.starts_with("220"));
-        assert!(written.contains("MailLaser"));
-        assert!(written.ends_with("\r\n"));
+        assert_eq!(written, "220 mx.example.com ESMTP\r\n");
     }
 
     // --- ESMTP parameters on MAIL FROM / RCPT TO (RFC 5321 §4.1.2, RFC 1870) ---
