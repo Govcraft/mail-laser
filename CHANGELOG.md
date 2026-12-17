@@ -1,6 +1,20 @@
 # CHANGELOG (MailLaser)
 
 
+<a name="v3.0.3"></a>
+## [v3.0.3](https://github.com/Govcraft/mail-laser/compare/v3.0.2...v3.0.3)
+
+> 2026-10-19
+
+### Bug Fixes
+
+* **smtp:** accept ESMTP parameters on MAIL FROM and RCPT TO
+
+### Code Refactoring
+
+* **webhook:** compute plain-HTTP allowance with cfg! instead of cfg attributes
+
+
 <a name="v3.0.2"></a>
 ## [v3.0.2](https://github.com/Govcraft/mail-laser/compare/v3.0.1...v3.0.2)
 

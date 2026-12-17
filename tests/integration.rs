@@ -24,13 +24,13 @@ use mail_laser::webhook::WebhookState;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio_rustls::TlsConnector;
 use testcontainers::core::wait::WaitFor;
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 fn init_crypto() {
     rustls::crypto::aws_lc_rs::default_provider()
@@ -317,8 +317,7 @@ async fn start_dns_mock(domain: &str, spf_txt: &str, dmarc_txt: &str) -> String 
         ),
         1,
     );
-    let dmarc_name =
-        Name::from_ascii(format!("_dmarc.{}.", domain)).expect("dmarc name parses");
+    let dmarc_name = Name::from_ascii(format!("_dmarc.{}.", domain)).expect("dmarc name parses");
     authority.upsert_mut(
         Record::from_rdata(
             dmarc_name,
@@ -896,6 +895,136 @@ async fn test_oversize_message_rejected_with_552() {
     runtime.shutdown_all().await.ok();
 }
 
+/// Clients that honour our `250-SIZE` EHLO line (Google Workspace, Postfix, ...)
+/// append ESMTP parameters to the envelope commands (RFC 5321 §4.1.2, RFC 1870).
+/// A declared SIZE above the limit is refused up front with `552`; a fitting one
+/// is accepted with `250` and the message is delivered to the webhook.
+#[tokio::test]
+async fn test_esmtp_parameters_accepted_end_to_end() {
+    init_crypto();
+    let (_container, mock_url) = start_mockserver().await;
+    configure_mockserver(&mock_url, "/webhook", 200, None, None).await;
+
+    let smtp_port = get_free_port();
+    let webhook_url = format!("{}/webhook", mock_url);
+    let mut config = test_config(smtp_port, &webhook_url);
+    config.max_message_size_bytes = 100_000;
+
+    let mut runtime = ActonApp::launch_async().await;
+    let webhook_handle = WebhookState::create(&mut runtime, &config).await.unwrap();
+    let _smtp_handle = SmtpListenerState::create(
+        &mut runtime,
+        &config,
+        webhook_handle,
+        test_policy(),
+        test_backend(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let smtp_addr = format!("127.0.0.1:{}", smtp_port);
+    wait_for_smtp(&smtp_addr, Duration::from_secs(5)).await;
+
+    let stream = TcpStream::connect(&smtp_addr).await.expect("connect");
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    async fn read_reply(reader: &mut BufReader<tokio::io::ReadHalf<TcpStream>>) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("server response timed out")
+            .expect("read ok");
+        line
+    }
+
+    let greeting = read_reply(&mut reader).await;
+    assert!(greeting.starts_with("220"), "greeting: {:?}", greeting);
+
+    writer
+        .write_all(b"EHLO mail-yw1-f169.google.com\r\n")
+        .await
+        .unwrap();
+    loop {
+        let line = read_reply(&mut reader).await;
+        assert!(line.starts_with("250"), "EHLO failed: {:?}", line);
+        if line.starts_with("250 ") {
+            break;
+        }
+    }
+
+    writer
+        .write_all(b"MAIL FROM:<sender@test.com> SIZE=200000\r\n")
+        .await
+        .unwrap();
+    let oversize = read_reply(&mut reader).await;
+    assert_eq!(
+        oversize, "552 5.3.4 Message size exceeds fixed maximum message size\r\n",
+        "declared SIZE above the limit must be refused at MAIL FROM"
+    );
+
+    writer
+        .write_all(b"MAIL FROM:<sender@test.com> SIZE=68311 BODY=8BITMIME\r\n")
+        .await
+        .unwrap();
+    let mail_from = read_reply(&mut reader).await;
+    assert!(
+        mail_from.starts_with("250"),
+        "MAIL FROM with ESMTP parameters must be accepted, got: {:?}",
+        mail_from
+    );
+
+    writer
+        .write_all(b"RCPT TO:<target@example.com> NOTIFY=NEVER\r\n")
+        .await
+        .unwrap();
+    let rcpt_to = read_reply(&mut reader).await;
+    assert!(
+        rcpt_to.starts_with("250"),
+        "RCPT TO with ESMTP parameters must be accepted, got: {:?}",
+        rcpt_to
+    );
+
+    writer.write_all(b"DATA\r\n").await.unwrap();
+    let data = read_reply(&mut reader).await;
+    assert!(data.starts_with("354"), "DATA: {:?}", data);
+
+    writer
+        .write_all(
+            b"From: sender@test.com\r\n\
+              To: target@example.com\r\n\
+              Subject: ESMTP Params\r\n\
+              \r\n\
+              Hello from a SIZE-aware client.\r\n\
+              .\r\n",
+        )
+        .await
+        .unwrap();
+    let accepted = read_reply(&mut reader).await;
+    assert!(
+        accepted.starts_with("250"),
+        "message must be accepted, got: {:?}",
+        accepted
+    );
+
+    writer.write_all(b"QUIT\r\n").await.unwrap();
+    let quit = read_reply(&mut reader).await;
+    assert!(quit.starts_with("221"), "expected 221, got: {:?}", quit);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let requests = get_mockserver_requests(&mock_url, "/webhook").await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "Expected exactly 1 webhook request, got {}",
+        requests.len()
+    );
+
+    runtime.shutdown_all().await.ok();
+}
+
 #[tokio::test]
 async fn test_circuit_breaker_opens() {
     init_crypto();
@@ -1347,12 +1476,7 @@ async fn test_dmarc_enforce_rejects_fail_with_550() {
 
     // DNS mock: SPF `-all` forces SPF Fail; no DKIM signature → DKIM None;
     // DMARC record present → outcome Fail (not NoPolicy).
-    let dns_addr = start_dns_mock(
-        "dmarcfail.example",
-        "v=spf1 -all",
-        "v=DMARC1; p=reject;",
-    )
-    .await;
+    let dns_addr = start_dns_mock("dmarcfail.example", "v=spf1 -all", "v=DMARC1; p=reject;").await;
 
     let smtp_port = get_free_port();
     let webhook_url = format!("{}/webhook", mock_url);
