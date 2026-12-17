@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 
+const DEFAULT_SMTP_GREETING: &str = "MailLaser SMTP Server Ready";
 const DEFAULT_MAX_MESSAGE_SIZE_BYTES: u64 = 26_214_400; // 25 MiB
 const DEFAULT_MAX_ATTACHMENT_SIZE_BYTES: u64 = 10_485_760; // 10 MiB
 
@@ -80,6 +81,11 @@ pub struct Config {
 
     /// The network port the SMTP server should listen on. (Optional: `MAIL_LASER_PORT`, Default: 2525)
     pub smtp_port: u16,
+
+    /// Text of the SMTP greeting, without the `220 ` reply code (the server adds it).
+    /// Must not contain CR or LF. Empty values fall back to the default.
+    /// (Optional: `MAIL_LASER_SMTP_GREETING`, Default: "MailLaser SMTP Server Ready")
+    pub smtp_greeting: String,
 
     /// The IP address the health check HTTP server should listen on. (Optional: `MAIL_LASER_HEALTH_BIND_ADDRESS`, Default: "0.0.0.0")
     pub health_check_bind_address: String,
@@ -172,6 +178,7 @@ impl Config {
     /// - Required environment variables (`MAIL_LASER_TARGET_EMAILS`, `MAIL_LASER_WEBHOOK_URL`,
     ///   `MAIL_LASER_CEDAR_POLICIES`) are missing or `MAIL_LASER_TARGET_EMAILS` is empty/invalid.
     /// - Optional port variables (`MAIL_LASER_PORT`, `MAIL_LASER_HEALTH_PORT`) are set but cannot be parsed as `u16`.
+    /// - `MAIL_LASER_SMTP_GREETING` contains a carriage return or line feed.
     /// - `MAIL_LASER_ATTACHMENT_DELIVERY=s3` but required S3 fields are missing.
     pub fn from_env() -> Result<Self> {
         // Attempt to load variables from a .env file, if it exists. Ignore errors.
@@ -262,6 +269,17 @@ impl Config {
             }
         };
         log::info!("Config: Using smtp_port: {}", smtp_port);
+
+        let smtp_greeting = env::var("MAIL_LASER_SMTP_GREETING")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SMTP_GREETING.to_string());
+        if smtp_greeting.contains(['\r', '\n']) {
+            let err_msg = "MAIL_LASER_SMTP_GREETING must not contain CR or LF characters";
+            log::error!("{}", err_msg);
+            return Err(anyhow!(err_msg));
+        }
+        log::info!("Config: Using smtp_greeting: {}", smtp_greeting);
 
         let health_check_bind_address = env::var("MAIL_LASER_HEALTH_BIND_ADDRESS")
             .map(|val| {
@@ -464,6 +482,7 @@ impl Config {
             webhook_url,
             smtp_bind_address,
             smtp_port,
+            smtp_greeting,
             health_check_bind_address,
             health_check_port,
             header_prefixes,

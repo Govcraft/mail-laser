@@ -36,6 +36,7 @@ These have sensible defaults and can be left unset for most deployments.
 |----------|---------|-------------|
 | `MAIL_LASER_BIND_ADDRESS` | `0.0.0.0` | IP address the SMTP server binds to. |
 | `MAIL_LASER_PORT` | `2525` | Port the SMTP server listens on. Must be a valid port number (1-65535). |
+| `MAIL_LASER_SMTP_GREETING` | `MailLaser SMTP Server Ready` | Greeting text sent when a client connects. Set only the text; the server adds the `220 ` reply code. Values containing line breaks are rejected at startup. |
 | `MAIL_LASER_HEALTH_BIND_ADDRESS` | `0.0.0.0` | IP address the health check server binds to. |
 | `MAIL_LASER_HEALTH_PORT` | `8080` | Port the health check server listens on. |
 

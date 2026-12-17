@@ -38,6 +38,7 @@ struct SessionContext {
     header_prefixes: Vec<String>,
     policy: Arc<PolicyEngine>,
     backend: Arc<dyn AttachmentBackend>,
+    smtp_greeting: String,
     max_message_size_bytes: u64,
     max_attachment_size_bytes: u64,
     peer_addr: IpAddr,
@@ -112,6 +113,7 @@ impl SmtpListenerState {
                                         header_prefixes: config.header_prefixes.clone(),
                                         policy: policy.clone(),
                                         backend: backend.clone(),
+                                        smtp_greeting: config.smtp_greeting.clone(),
                                         max_message_size_bytes: config.max_message_size_bytes,
                                         max_attachment_size_bytes: config.max_attachment_size_bytes,
                                         peer_addr: peer_ip,
@@ -178,7 +180,7 @@ async fn handle_connection(mut stream: TcpStream, ctx: SessionContext) -> Result
         let writer = tokio::io::BufWriter::new(write_half);
         let mut protocol = SmtpProtocol::new(reader, writer, ctx.max_message_size_bytes);
 
-        protocol.send_greeting().await?;
+        protocol.send_greeting(&ctx.smtp_greeting).await?;
 
         loop {
             trace!("SMTP({:?}): Waiting for command...", protocol.get_state());
